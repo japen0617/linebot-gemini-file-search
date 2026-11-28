@@ -23,6 +23,7 @@ from linebot import AsyncLineBotApi, WebhookParser
 # Google GenAI imports
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 
 # Chat Session Manager
 from chat_session_manager import ChatSessionManager
@@ -98,9 +99,17 @@ if not GOOGLE_API_KEY:
     raise ValueError("Please set GOOGLE_API_KEY via env var or code.")
 
 # Model configuration
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 if not MODEL_NAME:
     raise ValueError("GEMINI_MODEL must not be empty")
+
+_fallback_env = os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.6-flash,gemini-4-hydrogen,gemini-4-argon")
+FALLBACK_MODELS = [
+    m.strip() for m in _fallback_env.split(",")
+    if m.strip() and m.strip() != MODEL_NAME
+]
+SERVICE_BUSY_MESSAGE = "⚠️ 目前 AI 服務處於尖峰忙碌狀態，請稍候 10～30 秒後再試一次。"
+
 
 # Initialize GenAI client (Note: File Search API only supports Gemini API, not VertexAI)
 client = genai.Client(api_key=GOOGLE_API_KEY)
@@ -190,10 +199,12 @@ async def show_loading_animation(chat_id: str, loading_seconds: int = 20):
             'loadingSeconds': loading_seconds
         }
 
-        # Fire-and-forget: don't wait for response
-        response = requests.post(url, headers=headers, json=payload, timeout=5)
+        # Run in thread pool so sync requests doesn't block FastAPI event loop
+        response = await asyncio.to_thread(
+            requests.post, url, headers=headers, json=payload, timeout=5
+        )
 
-        if response.status_code == 200:
+        if response.status_code in (200, 202):
             print(f"[INFO] Loading animation started for chat: {chat_id} ({loading_seconds}s)")
         else:
             print(f"[WARNING] Loading animation failed: {response.status_code} - {response.text}")
@@ -476,10 +487,8 @@ async def list_documents_in_store(store_name: str) -> Optional[list]:
         else:
             # Find store by display_name
             print(f"[DEBUG] Not in cache, searching for store with display_name: {store_name}")
-            stores = client.file_search_stores.list()
-            print(f"[DEBUG] Total stores found: {len(list(stores))}")
-
-            stores = client.file_search_stores.list()  # Re-list because iterator consumed
+            stores = list(client.file_search_stores.list())
+            print(f"[DEBUG] Total stores found: {len(stores)}")
             for store in stores:
                 store_display_name = getattr(store, 'display_name', None)
                 print(f"[DEBUG] Checking store: {store.name}, display_name: {store_display_name}")
@@ -765,15 +774,28 @@ async def query_file_search(query: str, store_name: str) -> tuple[str, list]:
             )
         )
 
-        # Generate content with file search
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=query,
-            config=types.GenerateContentConfig(
-                tools=[tool],
-                temperature=0.7,
-            )
-        )
+        # Generate content with file search (with 503 model fallback)
+        response = None
+        last_server_error = None
+        for candidate_model in [MODEL_NAME, *FALLBACK_MODELS]:
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=query,
+                    config=types.GenerateContentConfig(
+                        tools=[tool],
+                        temperature=0.7,
+                    )
+                )
+                break
+            except ServerError as se:
+                last_server_error = se
+                if getattr(se, "code", None) == 503:
+                    print(f"[WARN] {candidate_model} returned 503, trying next fallback model...")
+                    continue
+                raise
+        if response is None and last_server_error is not None:
+            return (SERVICE_BUSY_MESSAGE, [])
 
         # Extract grounding metadata (citations)
         citations = []
@@ -869,9 +891,43 @@ async def query_file_search_with_session(query: str, user_id: str, store_name: s
             enable_file_search=True
         )
 
-        # Step 4: Send message through chat session
-        print(f"[INFO] Sending message to chat session")
-        response = chat.send_message(query)
+        # Step 4: Send message through chat session (with 503 model fallback)
+        print(f"[INFO] Sending message to chat session ({MODEL_NAME})")
+        response = None
+        try:
+            response = chat.send_message(query)
+        except ServerError as se:
+            if getattr(se, "code", None) == 503 and FALLBACK_MODELS:
+                tool = types.Tool(
+                    file_search=types.FileSearch(
+                        file_search_store_names=[actual_store_name]
+                    )
+                )
+                history = list(chat.get_history()) if hasattr(chat, "get_history") else []
+                fallback_contents = [*history, query] if history else query
+                for fallback_model in FALLBACK_MODELS:
+                    try:
+                        print(f"[WARN] {MODEL_NAME} returned 503, falling back to {fallback_model}")
+                        response = client.models.generate_content(
+                            model=fallback_model,
+                            contents=fallback_contents,
+                            config=types.GenerateContentConfig(
+                                tools=[tool],
+                                temperature=0.7,
+                            )
+                        )
+                        break
+                    except ServerError as fallback_se:
+                        if getattr(fallback_se, "code", None) == 503:
+                            print(f"[WARN] {fallback_model} also returned 503, trying next...")
+                            continue
+                        raise
+                if response is None:
+                    return (SERVICE_BUSY_MESSAGE, [])
+            elif getattr(se, "code", None) == 503:
+                return (SERVICE_BUSY_MESSAGE, [])
+            else:
+                raise
 
         # Step 5: Extract citations (similar to stateless method)
         citations = []
@@ -938,11 +994,22 @@ async def analyze_image_with_gemini(image_path: Path) -> str:
             mime_type=mime_type
         )
 
-        # Generate content with image
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=["請詳細描述這張圖片的內容，包括主要物品、場景、文字等資訊。", image],
-        )
+        # Generate content with image (with 503 model fallback)
+        response = None
+        for candidate_model in [MODEL_NAME, *FALLBACK_MODELS]:
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=["請詳細描述這張圖片的內容，包括主要物品、場景、文字等資訊。", image],
+                )
+                break
+            except ServerError as se:
+                if getattr(se, "code", None) == 503:
+                    print(f"[WARN] {candidate_model} returned 503 during image analysis, trying next...")
+                    continue
+                raise
+        if response is None:
+            return SERVICE_BUSY_MESSAGE
 
         if response.text:
             return response.text
